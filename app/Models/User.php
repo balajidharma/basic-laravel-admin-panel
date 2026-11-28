@@ -7,14 +7,20 @@ use Illuminate\Contracts\Auth\MustVerifyEmail;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Foundation\Auth\User as Authenticatable;
 use Illuminate\Notifications\Notifiable;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Str;
+use Spatie\Permission\Contracts\Role as RoleContract;
 use Spatie\Permission\Traits\HasRoles;
 use Spatie\Activitylog\LogOptions;
 use Spatie\Activitylog\Traits\LogsActivity;
 
 class User extends Authenticatable implements MustVerifyEmail
 {
-    use HasFactory, HasRoles, LaravelCategories, Notifiable, LogsActivity;
+    use HasFactory, LaravelCategories, Notifiable, LogsActivity;
+    use HasRoles {
+        assignRole as protected baseAssignRole;
+        syncRoles as protected baseSyncRoles;
+    }
 
     /**
      * The attributes that are mass assignable.
@@ -54,6 +60,69 @@ class User extends Authenticatable implements MustVerifyEmail
         static::saving(function ($model) {
             $model->setUsername();
         });
+    }
+
+    /**
+     * Assign roles, preventing escalation to the super admin role by actors
+     * who are not super admins themselves.
+     */
+    public function assignRole(...$roles)
+    {
+        return $this->baseAssignRole(...$this->guardSuperAdminRoles($roles));
+    }
+
+    /**
+     * Sync roles, preventing escalation to the super admin role by actors
+     * who are not super admins themselves.
+     */
+    public function syncRoles(...$roles)
+    {
+        return $this->baseSyncRoles(...$this->guardSuperAdminRoles($roles));
+    }
+
+    /**
+     * Strip the super admin role from a role list when the acting user is not
+     * a super admin. Non web contexts (console, seeders, queued jobs) have no
+     * authenticated actor and are left untouched.
+     *
+     * @param  array<int, mixed>  $roles
+     * @return array<int, mixed>
+     */
+    protected function guardSuperAdminRoles(array $roles): array
+    {
+        $superAdmin = config('admin.roles.super_admin', 'super-admin');
+        $actor = Auth::user();
+
+        if (! $actor || $actor->hasRole($superAdmin)) {
+            return $roles;
+        }
+
+        $filtered = collect($roles)
+            ->flatten()
+            ->reject(fn ($role) => $this->isSuperAdminRole($role, $superAdmin))
+            ->values()
+            ->all();
+
+        return [$filtered];
+    }
+
+    /**
+     * Determine whether a role reference (name, id or model) resolves to the
+     * configured super admin role.
+     */
+    protected function isSuperAdminRole($role, string $superAdmin): bool
+    {
+        if ($role instanceof RoleContract) {
+            return $role->name === $superAdmin;
+        }
+
+        if (is_int($role) || (is_string($role) && ctype_digit($role))) {
+            $model = Role::find((int) $role);
+
+            return $model !== null && $model->name === $superAdmin;
+        }
+
+        return is_string($role) && $role === $superAdmin;
     }
 
     public function getActivitylogOptions(): LogOptions
